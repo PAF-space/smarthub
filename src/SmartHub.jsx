@@ -8,11 +8,11 @@ import {
   Users, Lock, X, ChevronRight, ChevronLeft, User, LogOut, Sparkles,
   ThumbsUp, ThumbsDown, Grip, Copy, Trash2, Edit3, Mic, MapPin,
   Archive, ArchiveRestore, Search, Repeat, Bell, BellOff, ShoppingCart,
-  Music, Play, Pause, SkipBack, SkipForward, Heart,
+  Music, Play, Pause, SkipBack, SkipForward, Heart, Zap,
 } from "lucide-react"
 import groceriesData from "./data/groceries.json"
 import {
-  formatTime, formatDate, toISO, dayKey, todayKey, minutesInTZ,
+  formatTime, formatDate, toISO, dayKey, todayKey, minutesInTZ, hourInTZ,
   keyToDate, dateToKey as fmtDate, dayBounds,
 } from "./lib/time"
 
@@ -4862,6 +4862,7 @@ function SettingsTab({ isMobile, session, household, members, foodPrefs, setFood
     { id: "reward", icon: Check, label: "Belöningstavlor", desc: "Dagar att bocka av på TV:n" },
     { id: "tv", icon: Monitor, label: "TV-editor", desc: "Anpassa TV-vyn, widgets & layout" },
     { id: "spotify", icon: Music, label: "Spotify", desc: "Koppla konto, välj spellistor" },
+    { id: "elpris", icon: Zap, label: "Elpris", desc: "Elområde för spotpriset på väggen" },
     { id: "household", icon: Users, label: "Hushåll & Medlemmar", desc: "Invite-kod, medlemmar" },
     { id: "food", icon: UtensilsCrossed, label: "Matpreferenser", desc: "Gillar, gillar inte, budget" },
     { id: "account", icon: LogOut, label: "Konto", desc: "Logga ut" },
@@ -4870,6 +4871,7 @@ function SettingsTab({ isMobile, session, household, members, foodPrefs, setFood
   if (activeSection === "profile") return <ProfileSection onBack={() => setActiveSection(null)} session={session} themeColor={themeColor} setThemeColor={setThemeColor} displayName={displayName} onSaveDisplayName={onSaveDisplayName} pushStatus={pushStatus} onEnablePush={onEnablePush} onDisablePush={onDisablePush} />
   if (activeSection === "theme") return <ThemeSection onBack={() => setActiveSection(null)} mobileTheme={mobileTheme} tvTheme={tvTheme} onSetMobileTheme={onSetMobileTheme} onSetTvTheme={onSetTvTheme} mobileDark={mobileDark} onToggleDark={onToggleDark} />
   if (activeSection === "reward") return <RewardChartsSection onBack={() => setActiveSection(null)} charts={rewardCharts || []} onAdd={onAddRewardChart} onUpdate={onUpdateRewardChart} onDelete={onDeleteRewardChart} onPin={onPinRewardChart} onReset={onResetRewardChart} />
+  if (activeSection === "elpris") return <ElprisSection onBack={() => setActiveSection(null)} tvSlots={tvSlots} onSaveTvSlots={onSaveTvSlots} />
   if (activeSection === "spotify") return <SpotifySection onBack={() => setActiveSection(null)} householdId={household?.id} tvSlots={tvSlots} onSaveTvSlots={onSaveTvSlots} />
   if (activeSection === "household") return <HouseholdSection onBack={() => setActiveSection(null)} household={household} members={members} userId={userId} onCreateInvite={onCreateInvite} />
   if (activeSection === "food") return <FoodPrefsSection onBack={() => setActiveSection(null)} foodPrefs={foodPrefs} setFoodPrefs={setFoodPrefs} />
@@ -5787,6 +5789,7 @@ function getTvSlotOptions() {
     { id: "countdown", label: "Nedräkning", color: "#db2777", icon: Sparkles },
     { id: "reward",    label: "Belöningstavla", color: ACCENT.todo, icon: Check },
     { id: "spotify",   label: "Spotify",  color: "#1db954",       icon: Music },
+    { id: "elpris",    label: "Elpris",   color: ELPRIS_ACCENT,   icon: Zap },
     { id: "empty",     label: "Tom",      color: "#94a3b8",       icon: X },
   ]
 }
@@ -5878,8 +5881,208 @@ function renderTvSlotWidget(type, p) {
   // active={!p.dark}: i nattläge slutar widgeten polla. Ingen tittar, och varje
   // anrop kostar en edge-funktionsinvokation.
   if (type === "spotify")  return <TvSpotifyCard householdId={p.householdId} playlists={p.spotifyPlaylists} dark={p.dark} active={!p.dark} />
+  if (type === "elpris")   return <TvElprisCard zone={p.elprisZone} dark={p.dark} />
   if (type === "empty")    return <div style={{ flex: 1, background: p.dark ? "rgba(255,255,255,0.04)" : t.inputBg, borderRadius: 14, border: `1px dashed ${p.dark ? "rgba(255,255,255,0.1)" : t.cardBorder}` }} />
   return null
+}
+
+// ── Elpris ──
+// Spotpriset per timme för hushållets elområde, via edge-funktionen `elpris`.
+const ELPRIS_ACCENT = "#f59e0b"
+const ELPRIS_LEVEL = {
+  low:  { label: "Billigt", color: "#16a34a" },
+  mid:  { label: "Normalt", color: "#d97706" },
+  high: { label: "Dyrt",    color: "#dc2626" },
+}
+const ELPRIS_ZONES = [
+  { id: "SE1", name: "Luleå", hint: "Norra Norrland" },
+  { id: "SE2", name: "Sundsvall", hint: "Södra Norrland" },
+  { id: "SE3", name: "Stockholm", hint: "Svealand och Göteborg" },
+  { id: "SE4", name: "Malmö", hint: "Södra Götaland" },
+]
+const ELPRIS_DEFAULT_ZONE = "SE3"
+const ELPRIS_POLL_MS = 15 * 60 * 1000
+const ELPRIS_MOMS = 1.25
+const elprisOre = sek => Math.round(sek * ELPRIS_MOMS * 100)
+
+function useElpris(zone, active = true) {
+  const [data, setData] = useState(null)
+  const [error, setError] = useState("")
+  useEffect(() => {
+    if (!active) return
+    let stopped = false
+    let timer
+    async function load() {
+      try {
+        const { data: d, error: e } = await supabase.functions.invoke("elpris", { body: { zone } })
+        if (e || d?.error) throw new Error(d?.error || e?.message || "inget svar")
+        if (stopped) return
+        setData(d)
+        setError("")
+        timer = setTimeout(load, ELPRIS_POLL_MS)
+      } catch (e) {
+        console.error("[elpris]", e)
+        if (stopped) return
+        setError(e.message || "Kunde inte hämta elpriset")
+        timer = setTimeout(load, 60 * 1000)
+      }
+    }
+    load()
+    return () => { stopped = true; clearTimeout(timer) }
+  }, [zone, active])
+  return { data, error }
+}
+
+function TvElprisCard({ zone = ELPRIS_DEFAULT_ZONE, dark, active = true }) {
+  const { data, error } = useElpris(zone, active)
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    const i = setInterval(() => setNow(Date.now()), 60 * 1000)
+    return () => clearInterval(i)
+  }, [])
+
+  const boxRef = useRef(null)
+  const [width, setWidth] = useState(0)
+  useLayoutEffect(() => {
+    const el = boxRef.current
+    if (!el || typeof ResizeObserver === "undefined") return
+    const measure = () => setWidth(el.clientWidth)
+    measure()
+    const ro = new ResizeObserver(measure)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
+
+  const text1 = dark ? "#e8eaf0" : t.text
+  const text2 = dark ? "rgba(255,255,255,0.65)" : t.textSec
+  const text3 = dark ? "rgba(255,255,255,0.35)" : t.textMuted
+
+  const barCount = width >= 300 ? 24 : 12
+  const hours = [...(data?.today || []), ...(data?.tomorrow || [])]
+  const idx = hours.findIndex(h => new Date(h.start).getTime() <= now && now < new Date(h.end).getTime())
+  const upcoming = idx >= 0 ? hours.slice(idx, idx + barCount) : []
+
+  const vals = upcoming.map(h => h.sek)
+  const lo = vals.length ? Math.min(...vals) : 0
+  const hi = vals.length ? Math.max(...vals) : 0
+  const level = sek => {
+    if (hi - lo < 0.02) return "mid"
+    const r = (sek - lo) / (hi - lo)
+    return r < 1 / 3 ? "low" : r > 2 / 3 ? "high" : "mid"
+  }
+  const curSek = data?.current && new Date(data.current.end).getTime() > now
+    ? data.current.sek
+    : upcoming[0]?.sek
+  const curLevel = curSek != null ? ELPRIS_LEVEL[level(curSek)] : null
+  const cheapest = upcoming.length ? upcoming.reduce((a, b) => (b.sek < a.sek ? b : a)) : null
+  const scaleMax = Math.max(hi, 0.01)
+  const labelEvery = barCount >= 24 ? 6 : 3
+
+  return (
+    <Card dark={dark} accent={ELPRIS_ACCENT} style={{ flex: 1, minHeight: 0 }}>
+      <div ref={boxRef} style={{ padding: "14px 16px", display: "flex", flexDirection: "column", flex: 1, minHeight: 0, gap: 10 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <Label color={ELPRIS_ACCENT} icon={Zap}>Elpris</Label>
+          <span style={{ fontFamily: "Nunito, sans-serif", fontSize: 12, fontWeight: 700, color: text3 }}>{zone}</span>
+        </div>
+
+        {!data ? (
+          <div style={{ margin: "auto", textAlign: "center", color: text3, fontFamily: "Nunito, sans-serif", fontSize: 13, fontWeight: 700, padding: 8 }}>
+            {error ? `Elpriset gick inte att hämta. Försöker igen om en minut.` : "Hämtar elpriset…"}
+          </div>
+        ) : !upcoming.length ? (
+          <div style={{ margin: "auto", color: text3, fontFamily: "Nunito, sans-serif", fontSize: 13, fontWeight: 700 }}>
+            Inga priser för den här timmen än
+          </div>
+        ) : (
+          <>
+            <div style={{ display: "flex", alignItems: "baseline", gap: 8, flexWrap: "wrap" }}>
+              <span style={{ fontFamily: "Comfortaa, sans-serif", fontSize: 38, fontWeight: 700, color: text1, lineHeight: 1, fontVariantNumeric: "tabular-nums" }}>
+                {elprisOre(curSek)}
+              </span>
+              <span style={{ fontFamily: "Nunito, sans-serif", fontSize: 13, fontWeight: 700, color: text2 }}>öre/kWh</span>
+              {curLevel && (
+                <span style={{
+                  marginLeft: "auto", fontFamily: "Nunito, sans-serif", fontSize: 12, fontWeight: 800,
+                  color: curLevel.color, background: `${curLevel.color}1f`,
+                  borderRadius: 999, padding: "4px 10px",
+                }}>{curLevel.label} nu</span>
+              )}
+            </div>
+
+            <div style={{ flex: 1, minHeight: 60, display: "flex", alignItems: "flex-end", gap: 2 }}>
+              {upcoming.map((h, i) => {
+                const lv = ELPRIS_LEVEL[level(h.sek)]
+                const pct = Math.max(4, (Math.max(h.sek, 0) / scaleMax) * 100)
+                const isNow = i === 0
+                const isCheapest = cheapest && h.start === cheapest.start
+                return (
+                  <div key={h.start} style={{ flex: 1, height: "100%", display: "flex", flexDirection: "column", justifyContent: "flex-end", alignItems: "center", minWidth: 0 }}>
+                    {isCheapest && <div style={{ width: 5, height: 5, borderRadius: 999, background: ELPRIS_LEVEL.low.color, marginBottom: 3 }} />}
+                    <div style={{
+                      width: "100%", height: `${pct}%`, borderRadius: "3px 3px 1px 1px",
+                      background: isNow ? lv.color : `${lv.color}66`,
+                      outline: isNow ? `2px solid ${lv.color}` : "none", outlineOffset: 1,
+                    }} />
+                  </div>
+                )
+              })}
+            </div>
+            <div style={{ display: "flex", gap: 2, marginTop: -4 }}>
+              {upcoming.map((h, i) => (
+                <div key={h.start} style={{ flex: 1, minWidth: 0, textAlign: "center", fontFamily: "Nunito, sans-serif", fontSize: 10, fontWeight: 700, color: text3, fontVariantNumeric: "tabular-nums" }}>
+                  {i % labelEvery === 0 ? String(hourInTZ(h.start)).padStart(2, "0") : ""}
+                </div>
+              ))}
+            </div>
+
+            <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", columnGap: 8, rowGap: 2, fontFamily: "Nunito, sans-serif", fontSize: 11, fontWeight: 700, color: text2 }}>
+              {cheapest && (
+                <span style={{ whiteSpace: "nowrap" }}>Billigast {formatTime(cheapest.start)} · {elprisOre(cheapest.sek)} öre</span>
+              )}
+              <span style={{ color: text3, whiteSpace: "nowrap" }}>inkl. moms, utan nätavgift</span>
+            </div>
+          </>
+        )}
+      </div>
+    </Card>
+  )
+}
+
+function ElprisSection({ onBack, tvSlots, onSaveTvSlots }) {
+  const zone = tvSlots?.elprisZone || ELPRIS_DEFAULT_ZONE
+  return (
+    <div>
+      <SectionHeader title="Elpris" onBack={onBack} />
+      <Card style={{ marginBottom: 12 }}>
+        <div style={{ padding: 16 }}>
+          <div style={{ fontFamily: "Nunito, sans-serif", fontSize: 13, fontWeight: 800, color: t.text }}>Elområde</div>
+          <p style={{ fontFamily: "Nunito, sans-serif", fontSize: 12, color: t.textSec, margin: "4px 0 12px", lineHeight: 1.5 }}>
+            Står på elräkningen, eller välj den stad som ligger närmast.
+          </p>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+            {ELPRIS_ZONES.map(z => {
+              const active = z.id === zone
+              return (
+                <button key={z.id} onClick={() => onSaveTvSlots({ ...(tvSlots || {}), elprisZone: z.id })} style={{
+                  textAlign: "left", padding: "12px 14px", borderRadius: 12, cursor: "pointer",
+                  background: active ? `${ELPRIS_ACCENT}14` : t.inputBg,
+                  border: active ? `2px solid ${ELPRIS_ACCENT}` : "2px solid transparent",
+                  fontFamily: "Nunito, sans-serif",
+                }}>
+                  <div style={{ fontSize: 15, fontWeight: 800, color: t.text }}>{z.id} · {z.name}</div>
+                  <div style={{ fontSize: 11, color: t.textSec, marginTop: 2 }}>{z.hint}</div>
+                </button>
+              )
+            })}
+          </div>
+        </div>
+      </Card>
+      <p style={{ fontFamily: "Nunito, sans-serif", fontSize: 11, color: t.textMuted, margin: "0 4px", lineHeight: 1.5 }}>
+        Lägg widgeten "Elpris" på väggen i TV-editorn. Priset är Nord Pools spotpris inklusive moms, utan nätavgift och elhandlarens påslag.
+      </p>
+    </div>
+  )
 }
 
 // Spotify-widget för väggen. Den tilldelas vilken ruta som helst i TV-editorn,
@@ -6560,6 +6763,7 @@ function TvViewContent({ persons, calEvents, pinnedList, onToggleItem, mealsByWe
     // Favoritspellistorna sparas i tv_layouts.slots, inte i en egen kolumn:
     // de är TV-konfiguration precis som widgetvalen, och slots är redan jsonb.
     spotifyPlaylists: s.spotifyPlaylists || [],
+    elprisZone: s.elprisZone || ELPRIS_DEFAULT_ZONE,
     onEventTap: onQuickEditEvent ? (ev => setPopoverId(ev.id)) : undefined,
   }
 

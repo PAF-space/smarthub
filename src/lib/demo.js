@@ -265,6 +265,19 @@ const DEMO_SPOTIFY = {
   },
 }
 
+function demoElpris(zone = "SE3") {
+  const start = new Date()
+  start.setMinutes(0, 0, 0)
+  start.setHours(0)
+  const day = offsetDays => Array.from({ length: 24 }, (_, h) => {
+    const s = new Date(start.getTime() + (offsetDays * 24 + h) * 3600000)
+    const curve = 0.35 + 0.55 * Math.exp(-((h - 8) ** 2) / 6) + 0.75 * Math.exp(-((h - 18) ** 2) / 5)
+    const sek = Math.round((curve + offsetDays * 0.08 - (h < 5 ? 0.15 : 0)) * 1000) / 1000
+    return { start: s.toISOString(), end: new Date(s.getTime() + 3600000).toISOString(), sek }
+  })
+  return { zone, today: day(0), tomorrow: day(1), current: null, fetched_at: new Date().toISOString() }
+}
+
 function demoSpotify(body) {
   const { action } = body || {}
   if (action === "status") {
@@ -338,6 +351,7 @@ export function createDemoClient() {
           })
         }
         if (name === "spotify") return demoSpotify(opts?.body || {})
+        if (name === "elpris") return Promise.resolve({ data: demoElpris(opts?.body?.zone), error: null })
         return Promise.resolve({ data: null, error: { message: "Avstängt i demoläget" } })
       },
     },
